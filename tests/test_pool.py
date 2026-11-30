@@ -91,7 +91,7 @@ def test_cpu_timeout_respawns_without_a_gpu():
     try:
         with pytest.raises(WorkerTimeout) as exc_info:
             pool.submit(prog(*harness_call("sleep", "sleep", [2.0])), timeout=0.2)
-        recovered = pool.submit(successful_program(), timeout=10)
+        recovered = pool.submit(successful_program(), timeout=10, worker_wait_timeout=30)
     finally:
         pool.shutdown()
 
@@ -121,7 +121,7 @@ def test_timeout_removes_the_parent_owned_request_workspace(pool, tmp_path):
 
     workspace = marker.read_text()
     assert os.path.basename(workspace).startswith("kcoral-program-")
-    assert not os.path.exists(workspace)
+    wait_until(lambda: not os.path.exists(workspace))  # removed once the kill confirms exit
 
 
 def test_crash_replaces_worker_and_recovers(pool):
@@ -129,8 +129,9 @@ def test_crash_replaces_worker_and_recovers(pool):
         pool.submit(prog(*harness_call("boom", "crash", [])), timeout=10)
     assert exc_info.value.gpu_id == 0 and exc_info.value.elapsed_ms >= 0
     assert exc_info.value.instruction_index == 2 and exc_info.value.exitcode == 1
-    # worker was respawned; the next request succeeds on the fresh worker
-    assert pool.submit(successful_program(), timeout=10).execution.status == "COMPLETED"
+    # the worker is respawned after the reply; the next request waits for it
+    recovered = pool.submit(successful_program(), timeout=10, worker_wait_timeout=30)
+    assert recovered.execution.status == "COMPLETED"
 
 
 def wait_until(predicate, timeout=10):
@@ -212,7 +213,7 @@ class _ExitedProcess:
     [EOFError("eof"), ConnectionResetError("reset"), BrokenPipeError("broken"), OSError("io")],
     ids=["eof", "connection-reset", "broken-pipe", "os-error"],
 )
-def test_run_replaces_worker_on_pipe_failures(pipe_error):
+def test_run_retires_worker_on_pipe_failures(pipe_error):
     worker = object.__new__(Worker)
     worker._sandbox_mode = "none"
     worker._sandbox = None
@@ -228,7 +229,8 @@ def test_run_replaces_worker_on_pipe_failures(pipe_error):
 
     assert exc_info.value.__cause__ is pipe_error
     assert exc_info.value.exitcode == 1
-    assert replacements == [(leases, "crashed")]
+    assert exc_info.value.retire_reason == "crashed"  # the pool replaces it after the reply
+    assert replacements == []
 
 
 def test_worker_prepares_before_parent_grants_gpu_initialization(monkeypatch):
@@ -364,7 +366,7 @@ def test_replacement_quarantines_before_releasing_unconfirmed_initialization(gpu
     for gpu in gpus:
         with pytest.raises(GPUUnavailable):
             leases.acquire(gpu, "next")
-        assert leases._holder[gpu] is worker
+        assert leases._holder[gpu] is None  # released, and still refused to others
 
 
 def test_background_replacement_closes_pool_on_unconfirmed_cleanup(pool, monkeypatch):
@@ -412,22 +414,18 @@ def test_timeout_kills_and_replaces_worker(pool):
     with pytest.raises(WorkerTimeout) as exc_info:
         pool.submit(prog(*harness_call("s", "sleep", [5.0])), timeout=0.5)
     assert exc_info.value.gpu_id == 0 and exc_info.value.elapsed_ms >= 500
-    assert pool.submit(successful_program(), timeout=10).execution.status == "COMPLETED"
+    recovered = pool.submit(successful_program(), timeout=10, worker_wait_timeout=30)
+    assert recovered.execution.status == "COMPLETED"
 
 
 def test_health_reports_idle_workers(pool):
     pool.submit(successful_program(), timeout=10)
     health = pool.health()
     assert health["queue_length"] == 0
-    assert health["workers"] == [
-        {
-            "worker_id": "gpu0/w0",
-            "gpu_id": 0,
-            "status": "idle",
-            "uptime_seconds": health["workers"][0]["uptime_seconds"],
-        }
-    ]
-    assert health["workers"][0]["uptime_seconds"] >= 0
+    (worker,) = health["workers"]
+    assert worker["worker_id"] == "gpu0/w0" and worker["gpu_id"] == 0
+    assert worker["state"] == "idle" and worker["state_seconds"] >= 0
+    assert "request_id" not in worker and "stuck_process_trees" not in worker
     # the pool serves one target; versions are reported separately
     assert health["target"] == {"arch": "fake"} and health["versions"] == {}
 
@@ -576,7 +574,9 @@ def test_killing_a_worker_frees_the_gpu_it_held(shared_gpu_pool):
     does it - otherwise that GPU would be stranded for good."""
     with pytest.raises(WorkerTimeout):
         shared_gpu_pool.submit(prog(*harness_call("s", "sleep", [10.0])), timeout=0.5)
-    assert shared_gpu_pool.health()["gpus"] == [{"gpu_id": 0, "lease_depth": 0}]
+    # The kill that frees it runs after the reply.
+    wait_until(lambda: shared_gpu_pool._leases.depth(0) == 0)
+    assert shared_gpu_pool.health()["gpus"][0]["quarantined"] is None
     # The other worker can still reach the GPU.
     assert shared_gpu_pool.submit(successful_program(), timeout=10).execution.status == "COMPLETED"
 
@@ -621,7 +621,7 @@ def test_cancelling_a_gpu_waiter_leaves_the_gpu_holder_alone(shared_gpu_pool):
         waiter.result(timeout=10)
     holder.join()
     assert results["holder"].execution.status == "COMPLETED"
-    assert shared_gpu_pool.health()["gpus"] == [{"gpu_id": 0, "lease_depth": 0}]
+    wait_until(lambda: shared_gpu_pool._leases.depth(0) == 0)  # the waiter's kill, after its reply
 
 
 def test_poison_replaces_only_the_corresponding_worker(shared_gpu_pool):
@@ -662,6 +662,12 @@ class _LeaseRecorder:
     def abandon(self, gpu_id, holder):
         self._record_if_held(gpu_id, holder)
         self._inner.abandon(gpu_id, holder)
+
+    def blocked(self, gpu_ids):
+        return self._inner.blocked(gpu_ids)
+
+    def lift_quarantine(self, owner):
+        self._inner.lift_quarantine(owner)
 
     def _record_if_held(self, gpu_id, holder):
         with self._lock:
@@ -947,8 +953,9 @@ def test_large_input_failures_do_not_leak_parent_fds(memfd_worker, failure, monk
                 raise BrokenPipeError("handle not delivered")
 
             patch.setattr(worker_module, "_send_handle", failed_send)
-        with pytest.raises(WorkerTimeout if failure == "timeout" else WorkerCrashed):
+        with pytest.raises(WorkerTimeout if failure == "timeout" else WorkerCrashed) as caught:
             memfd_worker.run(tensor_program(data, source), 0.3, NoopLeases())
+    memfd_worker.replace(NoopLeases(), caught.value.retire_reason)  # what the pool does
     assert memfd_worker.pid != pid
     check_result(memfd_worker, data, 3 * len(data))
     assert fd_count() == before

@@ -94,7 +94,7 @@ async def report_node(url, node_id, instance, health):
                     supervisor_instance_id="supervisor-" + node_id,
                     server_instance_id=instance,
                     worker_count=len(snapshot["workers"]),
-                    busy_workers=sum(w["status"] == "busy" for w in snapshot["workers"]),
+                    busy_workers=sum(w["state"] != "idle" for w in snapshot["workers"]),
                     target=snapshot["target"],
                     versions=snapshot["versions"],
                 )
@@ -250,7 +250,7 @@ async def _early_responses(tmp_path):
         )
 
         def snapshot():
-            return {"workers": [{"status": "idle"}], "target": {"arch": "fake"}, "versions": {}}
+            return {"workers": [{"state": "idle"}], "target": {"arch": "fake"}, "versions": {}}
 
         async with report_node(url, "large-response", "large-instance", snapshot):
             await manager.start()
@@ -303,7 +303,7 @@ async def _errors_and_cancel(tmp_path):
         )
 
         def snapshot():
-            return {"workers": [{"status": "idle"}], "target": {"arch": "fake"}, "versions": {}}
+            return {"workers": [{"state": "idle"}], "target": {"arch": "fake"}, "versions": {}}
 
         async with report_node(url, "cancel", "cancel-instance", snapshot):
             await manager.start()
@@ -480,7 +480,7 @@ async def _cancel_reason(tmp_path, failure):
         )
 
         def snapshot():
-            return {"workers": [{"status": "idle"}], "target": {}, "versions": {}}
+            return {"workers": [{"state": "idle"}], "target": {}, "versions": {}}
 
         async with report_node(url, "reason", "reason-instance", snapshot):
             await manager.start()
@@ -586,7 +586,7 @@ async def _supervisor_reports_python_worker_status(tmp_path):
                     routed = (await client.get(router_url + "/health")).json()
                     HealthResponse.model_validate(direct)
                     HealthResponse.model_validate(routed)
-                    assert set(direct) == set(routed)
+                    assert set(direct) - set(routed) == {"gpus", "workers"}  # direct only
                     assert direct["gpu_count"] == 0
                     assert routed["gpu_count"] is None
                     assert (

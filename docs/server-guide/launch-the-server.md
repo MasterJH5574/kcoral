@@ -246,6 +246,8 @@ worker exclusive access to its GPU while it executes or measures GPU work.
 | `--workers-per-gpu` | `8` | — | Workers per GPU in GPU mode |
 | `--max-requests-per-worker` | `1` | — | Requests before replacement; `0` allows unlimited reuse |
 | `--worker-termination-grace-seconds` | `5` | — | Seconds between SIGTERM and SIGKILL when stopping a failed worker |
+| `--worker-kill-wait-seconds` | `60` | — | Seconds after the grace period before the server stops waiting for a killed worker's processes |
+| `--worker-quarantine-recheck-seconds` | `10` | — | Interval between checks of a killed worker's leftover processes |
 | `--sandbox` | `bubblewrap` | — | Filesystem isolation; `none` disables it |
 | `--sandbox-readonly-path` | No additional paths | — | Additional read-only dependency path; repeatable |
 | `--lease-policy` | `fifo` | — | Lease grant order: `fifo` by arrival, `fair` takes turns between clients |
@@ -254,6 +256,18 @@ worker exclusive access to its GPU while it executes or measures GPU work.
 select their devices from this option, so setting `CUDA_VISIBLE_DEVICES` on the
 front-end does not restrict the server. All selected GPUs must report the same
 target architecture. CPU mode ignores `--gpus` and uses `--num-workers` instead.
+
+A worker that times out, crashes or is cancelled is killed after its reply is
+sent. If its processes have not exited `--worker-kill-wait-seconds` after the
+grace period, as with a process in uninterruptible sleep on a stalled disk, the
+server stops waiting, sends SIGKILL to each leftover process itself, and starts
+a replacement. It keeps the GPU quarantined while any leftover process has a GPU
+device open, has not yet taken that SIGKILL, or cannot be inspected, and
+re-checks every `--worker-quarantine-recheck-seconds`. A worker with two such
+leftover trees is parked: it is not handed requests until one exits, and when
+every worker is parked or on a quarantined GPU, requests receive 503.
+`GET /health` lists the leftover processes with their state and kernel wait
+channel.
 
 The default replaces a worker after each request, giving the next request a
 fresh process and GPU context. Reusing workers can reduce replacement overhead,

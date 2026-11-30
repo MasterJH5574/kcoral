@@ -48,6 +48,8 @@ class ServerConfig:
     sandbox_readonly_paths: list[Path] = field(default_factory=list)
     lease_policy: str = "fifo"  # "fair" takes turns between clients on each GPU
     worker_termination_grace_seconds: float = 5.0  # SIGTERM-to-SIGKILL window on kill
+    worker_kill_wait_seconds: float = 60.0  # then wait this long for a killed tree to exit
+    worker_quarantine_recheck_seconds: float = 10.0  # re-inspect a stuck tree this often
     max_request_bytes: int = 256 * 1024**2  # 256 MB request cap
     max_response_bytes: int = 256 * 1024**2  # cap on the serialized results payload
     output_limit_bytes: int = 1024**2  # per-request stdout/stderr capture cap

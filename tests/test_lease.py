@@ -31,6 +31,9 @@ class FakeWorker:
     request_id: str | None = None
     client: str | None = None
 
+    def _set_state(self, state: str) -> None:
+        pass
+
 
 def test_the_gpu_goes_to_waiters_in_arrival_order():
     """FIFO is the property that bounds how long a worker can wait, so it is the

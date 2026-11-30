@@ -2,12 +2,13 @@
 
 `submit` blocks (call it from a thread), acquires an idle worker, runs the
 program, and returns a :class:`SubmitOutcome` - the execution outcome, the
-worker's optional GPU id, and the queue/execution/lease timings. The worker
-returns to the idle set respawned already if it crashed or timed out; the raised
-:class:`WorkerTimeout` / :class:`WorkerCrashed` carries the same attribution
+worker's optional GPU id, and the queue/execution/lease timings. A worker that
+crashed, timed out or was cancelled is killed and respawned on a background
+thread after ``submit`` raises, so the reply does not wait for either; the raised
+:class:`WorkerTimeout` / :class:`WorkerCrashed` carries the attribution
 (``gpu_id``, ``queue_ms``, ``elapsed_ms``). When no worker becomes free within
-``worker_wait_timeout`` it raises :class:`PoolBusy` (the front-end maps that to
-HTTP 503).
+``worker_wait_timeout``, or every GPU is quarantined, it raises :class:`PoolBusy`
+(the front-end maps that to HTTP 503).
 
 More workers than GPUs is the point: while one compiles, another can measure on
 the GPU it is not using. They take turns through a per-GPU lease, so no two ever
@@ -45,7 +46,14 @@ class IdleWorkers:
     on one GPU's workers while another GPU sits idle.
     """
 
-    def __init__(self, workers: list[Worker]) -> None:
+    def __init__(
+        self,
+        workers: list[Worker],
+        blocked: Callable[[int | None], bool] = lambda gpu: False,
+        parked: Callable[[Worker], bool] = lambda worker: False,
+    ) -> None:
+        # Not handed out: workers on a quarantined device, and parked workers.
+        self._blocked, self._parked = blocked, parked
         self._lock = threading.Lock()
         self._closed = False
         self._idle: dict[int | None, list[Worker]] = {}  # device -> its free workers
@@ -56,15 +64,15 @@ class IdleWorkers:
         self._waiters: deque[Ticket] = deque()  # requests with no worker yet
 
     def acquire(self, timeout: float, cancelled: threading.Event | None = None) -> Worker | None:
-        """A worker from the least-loaded GPU, or None if none frees up in time
-        or ``cancelled`` is set first."""
+        """A worker from the least-loaded GPU, or None if none frees up in time,
+        ``cancelled`` is set first, or none can be handed out at all."""
         with self._lock:
             if self._closed:
                 return None
             worker = self._claim_least_loaded()
             if worker is not None:
                 return worker
-            if timeout <= 0:
+            if timeout <= 0 or self._hopeless_locked():
                 return None
             ticket = Ticket()
             self._waiters.append(ticket)
@@ -78,13 +86,49 @@ class IdleWorkers:
     def release(self, worker: Worker) -> None:
         with self._lock:
             self._assigned[worker.gpu_id] -= 1
+            worker._set_state("idle")
             if self._closed:
                 return
             self._idle[worker.gpu_id].append(worker)
-            if self._waiters:
-                ticket = self._waiters.popleft()
-                ticket.value = self._claim_least_loaded()  # never None: one just returned
-                ticket.event.set()
+            self._serve_waiters_locked()
+
+    def wake(self) -> None:
+        """Re-serve waiters after a quarantine starts or lifts, or a stuck tree exits."""
+        with self._lock:
+            if not self._closed:
+                self._serve_waiters_locked()
+
+    def take(self, wanted: Callable[[Worker], bool]) -> list[Worker]:
+        """Mark out every idle worker ``wanted`` accepts; each goes back through release."""
+        with self._lock:
+            if self._closed:
+                return []
+            taken = [w for workers in self._idle.values() for w in workers if wanted(w)]
+            for worker in taken:
+                self._idle[worker.gpu_id].remove(worker)
+                self._assigned[worker.gpu_id] += 1
+            return taken
+
+    def _hopeless_locked(self) -> bool:
+        """No worker can be handed out until a quarantine lifts or a stuck tree exits."""
+        if all(map(self._blocked, self._idle)):
+            return True
+        return not any(self._assigned.values()) and not any(
+            not self._parked(worker)
+            for gpu, workers in self._idle.items()
+            if not self._blocked(gpu)
+            for worker in workers
+        )
+
+    def _serve_waiters_locked(self) -> None:
+        """Hand waiters free workers, or turn them all away if none can be handed out."""
+        while self._waiters and (worker := self._claim_least_loaded()) is not None:
+            ticket = self._waiters.popleft()
+            ticket.value = worker
+            ticket.event.set()
+        if self._hopeless_locked():
+            while self._waiters:
+                self._waiters.popleft().event.set()  # value None: the pool answers 503
 
     def close(self) -> None:
         with self._lock:
@@ -94,12 +138,20 @@ class IdleWorkers:
 
     def _claim_least_loaded(self) -> Worker | None:
         """A free worker from the GPU with fewest out, marked out. Needs ``_lock``."""
-        with_a_free_worker = [gpu for gpu, workers in self._idle.items() if workers]
+        free = {
+            gpu: [worker for worker in workers if not self._parked(worker)]
+            for gpu, workers in self._idle.items()
+            if not self._blocked(gpu)
+        }
+        with_a_free_worker = [gpu for gpu, workers in free.items() if workers]
         if not with_a_free_worker:
             return None
         gpu_id = min(with_a_free_worker, key=lambda gpu: self._assigned[gpu])
+        worker = free[gpu_id][-1]
+        self._idle[gpu_id].remove(worker)
         self._assigned[gpu_id] += 1
-        return self._idle[gpu_id].pop()
+        worker._set_state("busy")
+        return worker
 
     def snapshot(self) -> tuple[set[int], int]:
         """``id()`` of every idle worker, and the number of requests waiting."""
@@ -129,6 +181,10 @@ class _EitherEvent:
 
     def is_set(self) -> bool:
         return any(event.is_set() for event in self._events)
+
+
+def _ids(gpu_id: int | None) -> tuple[int, ...]:
+    return () if gpu_id is None else (gpu_id,)
 
 
 class MixedTargets(Exception):
@@ -168,6 +224,8 @@ class WorkerPool:
         sandbox: str = "bubblewrap",
         sandbox_readonly_paths: tuple[Path, ...] = (),
         lease_policy: LeasePolicy = "fifo",
+        kill_wait_seconds: float = 60.0,
+        quarantine_recheck_seconds: float = 10.0,
     ) -> None:
         if max_requests_per_worker < 0:
             raise ValueError("max_requests_per_worker must be non-negative")
@@ -181,6 +239,11 @@ class WorkerPool:
             raise ValueError("a GPU worker pool needs at least one GPU")
         self._factory = runtime_factory
         self._termination_grace_seconds = termination_grace_seconds
+        self._kill_options = {
+            "leases": None,  # filled in below, once the leases exist
+            "kill_wait_seconds": kill_wait_seconds,
+            "quarantine_recheck_seconds": quarantine_recheck_seconds,
+        }
         self._events = events or EventLogger(None)
         capture_dir = self._events.subdir("output")
         # (device, index) pairs: the index names a worker within its device, so a
@@ -197,6 +260,11 @@ class WorkerPool:
         self._shutdown_done = False
         self._workers = []
         self._transient_workers: set[Worker] = set()
+        self._gpus = list(dict.fromkeys(gpus))
+        self._leases = (
+            NoopLeases() if cpu_workers is not None else GPULeases(self._gpus, lease_policy)
+        )
+        self._kill_options["leases"] = self._leases
         try:
             for device, index in devices:
                 self._workers.append(
@@ -210,17 +278,20 @@ class WorkerPool:
                         capture_dir=str(capture_dir) if capture_dir is not None else None,
                         sandbox=sandbox,
                         sandbox_readonly_paths=sandbox_readonly_paths,
+                        **self._kill_options,
                     )
                 )
         except BaseException:
             for worker in self._workers:
                 worker.close()
             raise
-        self._gpus = list(dict.fromkeys(gpus))
-        self._idle = IdleWorkers(self._workers)
-        self._leases = (
-            NoopLeases() if cpu_workers is not None else GPULeases(self._gpus, lease_policy)
+        self._idle = IdleWorkers(
+            self._workers, lambda gpu: self._leases.blocked(_ids(gpu)), lambda w: w.parked
         )
+        for worker in self._workers:
+            worker._on_capacity = self._capacity_changed
+        if isinstance(self._leases, GPULeases):
+            self._leases.on_change = self._capacity_changed
         self._replacing: dict[threading.Thread, Worker] = {}
         self._replacing_lock = threading.Lock()  # so shutdown can copy it mid-flight
         self._require_one_target()
@@ -248,6 +319,10 @@ class WorkerPool:
         if worker is None:
             if cancelled is not None and cancelled.is_set():
                 raise RequestCancelled("request cancelled while waiting for a worker")
+            if all(self._leases.blocked(_ids(gpu)) for gpu in {w.gpu_id for w in self._workers}):
+                raise PoolBusy("every GPU is quarantined", queue_ms=queue_ms)
+            if all(w.parked for w in self._workers):
+                raise PoolBusy("every worker waits for its killed processes", queue_ms=queue_ms)
             raise PoolBusy("all workers busy", queue_ms=queue_ms)
         with self._condition:
             if self._closing.is_set():
@@ -256,6 +331,9 @@ class WorkerPool:
             if cancelled is not None and cancelled.is_set():  # granted as it was cancelled
                 self._idle.release(worker)
                 raise RequestCancelled("request cancelled while waiting for a worker")
+            if gpu_count is None and self._leases.blocked(worker.gpu_ids):  # quarantined since
+                self._idle.release(worker)
+                raise PoolBusy("GPU quarantined", queue_ms=queue_ms)
             self._active += 1
         run_started = time.monotonic()
         retire_reason = None
@@ -289,6 +367,7 @@ class WorkerPool:
                         sandbox=slot._sandbox_mode,
                         sandbox_readonly_paths=slot._sandbox_readonly_paths,
                         start=False,
+                        **self._kill_options,
                     )
                     with self._condition:
                         self._transient_workers.add(worker)
@@ -336,8 +415,13 @@ class WorkerPool:
             self.begin_shutdown()
             raise
         except GPUUnavailable as exc:
+            retire_reason = exc.retire_reason
             raise PoolBusy(str(exc), queue_ms) from exc
+        except RequestCancelled as exc:
+            retire_reason = exc.retire_reason
+            raise
         except (WorkerTimeout, WorkerCrashed) as exc:
+            retire_reason = exc.retire_reason
             exc.worker_id = worker.worker_id
             exc.gpu_id = worker.gpu_id
             exc.gpu_ids = gpu_ids
@@ -347,32 +431,24 @@ class WorkerPool:
             exc.elapsed_ms = (time.monotonic() - run_started) * 1000
             raise
         finally:
+            # A worker being killed may still run on its GPU, so its lease is let go
+            # only by the kill, on a background thread, after the reply.
+            worker.client = slot.client = None
             try:
                 if worker is not slot:
-                    if not cleanup_failed:
-                        worker._kill_with_gpu_lease(self._leases)
-                    worker.close()
-                    with self._condition:
-                        self._transient_workers.discard(worker)
-            except WorkerCleanupError:
-                self._leases.quarantine(worker.gpu_ids)
-                self.begin_shutdown()
-                raise
+                    slot.request_id = None
+                    self._in_background(self._dispose, worker, slot, cleanup_failed)
+                else:
+                    if retire_reason is None:
+                        self._leases.abandon(worker._lease_key, worker)
+                        worker.request_id = None
+                    self._release_or_replace(slot, retire_reason)
             finally:
-                self._leases.abandon(worker._lease_key, worker)
-                worker.request_id = slot.request_id = None
-                worker.client = slot.client = None
-                try:
-                    if worker is slot:
-                        self._release_or_replace(slot, retire_reason)
-                    else:
-                        self._idle.release(slot)
-                finally:
-                    with self._condition:
-                        self._active -= 1
-                        if self._closing.is_set():
-                            self._events.emit("shutdown_waiting", remaining=self._active)
-                        self._condition.notify_all()
+                with self._condition:
+                    self._active -= 1
+                    if self._closing.is_set():
+                        self._events.emit("shutdown_waiting", remaining=self._active)
+                    self._condition.notify_all()
 
     def _interfered_request(self, worker: Worker, execution, request_id: str | None) -> str | None:
         """The request holding the GPU when this one's ``cpu_only`` call touched it."""
@@ -387,17 +463,22 @@ class WorkerPool:
     def _release_or_replace(self, worker: Worker, retire_reason: str | None) -> None:
         """Hand the worker back, replacing its process first if it retired.
 
-        A retired worker has already exited, so it stays out of the idle set until
-        its replacement is ready. Building it on its own thread keeps it out of the
-        answered request's timings; a crash or timeout respawned in place already.
+        A retired worker stays out of the idle set until its replacement is ready.
+        Killing and rebuilding it on its own thread keeps both out of the answered
+        request's reply and timings.
         """
+        if retire_reason is None:
+            worker.request_id = None
+            self._idle.release(worker)
+            return
+        # Even during shutdown: the kill releases the lease that requests still
+        # draining may wait for. The worker skips its respawn once closing.
+        self._in_background(self._replace, worker, retire_reason)
+
+    def _in_background(self, target: Callable, worker: Worker, *args) -> None:
+        """Run ``target(worker, *args)`` on a thread that shutdown waits for."""
         with self._condition:
-            if retire_reason is None or self._closing.is_set():
-                self._idle.release(worker)
-                return
-            thread = threading.Thread(
-                target=self._replace, args=(worker, retire_reason), daemon=True
-            )
+            thread = threading.Thread(target=target, args=(worker, *args), daemon=True)
             with self._replacing_lock:
                 self._replacing[thread] = worker
             try:
@@ -407,12 +488,44 @@ class WorkerPool:
                 with self._replacing_lock:
                     self._replacing.pop(thread, None)
         # This fallback remains tracked by the active submit.
-        self._replace(worker, retire_reason)
+        target(worker, *args)
+
+    def _capacity_changed(self) -> None:
+        """After a quarantine starts or lifts, or a stuck tree exits: restart the
+        idle workers whose respawn was skipped, off any request's path, then
+        re-serve waiters."""
+        if self._closing.is_set():
+            return
+        for worker in self._idle.take(
+            lambda w: (
+                getattr(w, "_respawn_failed", False)
+                and not w.parked
+                and not self._leases.blocked(w.gpu_ids)
+            )
+        ):
+            self._in_background(self._replace, worker, "dead")
+        self._idle.wake()
+
+    def _dispose(self, worker: Worker, slot: Worker, cleanup_failed: bool) -> None:
+        """Kill a multi-GPU request's own worker, then free the seat it borrowed."""
+        try:
+            if not cleanup_failed:
+                worker._kill_with_gpu_lease(self._leases)
+            worker.close()
+            with self._condition:
+                self._transient_workers.discard(worker)
+        except WorkerCleanupError:
+            # Left among the transient workers, so shutdown retries its cleanup.
+            self._leases.quarantine(worker.gpu_ids)
+            self.begin_shutdown()
+        finally:
+            self._leases.abandon(worker._lease_key, worker)
+            self._idle.release(slot)
+            with self._replacing_lock:
+                self._replacing.pop(threading.current_thread(), None)
 
     def _replace(self, worker: Worker, reason: str) -> None:
         try:
-            if self._closing.is_set():
-                return
             worker.replace(self._leases, reason)
         except Exception as exc:
             if isinstance(exc, WorkerCleanupError):
@@ -431,6 +544,7 @@ class WorkerPool:
                 error=f"{type(exc).__name__}: {exc}",
             )
         finally:
+            worker.request_id = None
             self._idle.release(worker)
             with self._replacing_lock:
                 self._replacing.pop(threading.current_thread(), None)
@@ -450,31 +564,55 @@ class WorkerPool:
             raise MixedTargets(f"a pool serves one target, but {grouped}")
 
     def health(self) -> dict:
-        idle_ids, waiting = self._idle.snapshot()
-        now = time.monotonic()
+        """Per-GPU lease and quarantine state, and what each worker seat is doing.
+
+        Times are wall-clock seconds since the epoch.
+        """
+        _, waiting = self._idle.snapshot()
+        now = time.time()
+        workers = []
+        for w in self._workers:
+            # A failed respawn leaves a seat with no process until a request revives it.
+            dead = getattr(w, "_respawn_failed", False) and w.state == "idle"
+            state = "parked" if w.parked else "dead" if dead else w.state
+            entry = {
+                "worker_id": w.worker_id,
+                "gpu_id": w.gpu_id,
+                "generation": w.generation,
+                "state": state,
+                "state_since": w.state_since,
+                "state_seconds": max(0.0, now - w.state_since),
+            }
+            if state in ("busy", "killing") and w.request_id is not None:
+                entry["request_id"] = w.request_id
+            stuck = [tree.describe() for tree in w._stuck_trees if not tree.done.is_set()]
+            if stuck:
+                entry["stuck_process_trees"] = stuck
+            workers.append(entry)
         return {
             "queue_length": waiting,
             "target": self.target(),
             "versions": self.versions(),
-            "gpus": [{"gpu_id": gpu, "lease_depth": self._leases.depth(gpu)} for gpu in self._gpus],
-            "workers": [
-                {
-                    "worker_id": w.worker_id,
-                    "gpu_id": w.gpu_id,
-                    "status": "idle" if id(w) in idle_ids else "busy",
-                    "uptime_seconds": max(0.0, now - w.started_at),
-                }
-                for w in self._workers
+            "gpus": [
+                {**self._leases.describe(gpu), "lease_depth": self._leases.depth(gpu)}
+                for gpu in self._gpus
             ],
+            "workers": workers,
         }
 
     def load(self) -> dict[str, int]:
-        """Read capacity and assigned/waiting request counts."""
+        """Read capacity and assigned/waiting request counts.
+
+        Capacity leaves out workers being replaced and workers on a quarantined GPU.
+        """
         with self._condition:
             idle_ids, waiting = self._idle.snapshot()
             with self._replacing_lock:
                 replacing = {id(worker) for worker in self._replacing.values()} - idle_ids
-                capacity = len(self._workers) - len(replacing)
+            capacity = sum(
+                id(w) not in replacing and not w.parked and not self._leases.blocked(w.gpu_ids)
+                for w in self._workers
+            )
             return {
                 "request_capacity": 0 if self._closing.is_set() else capacity,
                 "requests_in_progress": self._active,

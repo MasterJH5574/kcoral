@@ -17,6 +17,8 @@ import ctypes
 import mmap
 import multiprocessing as mp
 import os
+import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -37,8 +39,11 @@ from kcoral.support import cuda as nvml
 from kcoral.support import sandbox as sandboxing
 from kcoral.support.platform import (
     _children,
+    _descendants,
     _drain_children,
     _enable_child_subreaper,
+    _process_info,
+    _signal,
     _terminate_process_tree,
     _wait_for_tree_exit,
 )
@@ -55,6 +60,7 @@ RETIRE_REASON_LEVEL = {
     "timeout": "WARNING",
     "cancelled": "INFO",
     "crashed": "ERROR",
+    "gpu_unavailable": "WARNING",
     "sandbox_cleanup": "WARNING",
     "dead": "WARNING",  # the failed respawn before it was already logged at ERROR
 }
@@ -327,6 +333,7 @@ class WorkerCleanupError(RuntimeError):
 
 
 class WorkerCrashed(Exception):
+    retire_reason: str | None = None  # set when the pool must kill and replace the worker
     # Attribution filled in by the pool when the failure happened under submit.
     worker_id: str | None = None
     gpu_id: int | None = None
@@ -340,15 +347,180 @@ class WorkerCrashed(Exception):
 
 
 class RequestCancelled(Exception):
-    """The request's client went away; any worker it reached was killed and replaced."""
+    """The request's client went away; any worker it reached is killed and replaced."""
+
+    retire_reason: str | None = None
 
 
 class WorkerTimeout(Exception):
+    retire_reason: str | None = None
     worker_id: str | None = None
     gpu_id: int | None = None
     queue_ms: float | None = None
     elapsed_ms: float | None = None
     output_tail: str = ""
+
+
+class StuckTree:
+    """A killed worker's process tree that outlived the kill wait, watched until it exits.
+
+    On handoff the server SIGKILLs every process below the root itself, so none
+    can open a GPU later even if the supervisor is stalled. Its GPUs stay
+    quarantined while a check finds a process that may hold one, has not taken
+    that SIGKILL, or cannot be read; the first check that finds none lifts the
+    quarantine. Its pipes and workspace are released only once the tree has exited.
+    """
+
+    def __init__(self, worker: Worker, process, control, cleanup: Callable[[], None]) -> None:
+        self.worker_id, self.gpu_id, self.gpu_ids = worker.worker_id, worker.gpu_id, worker.gpu_ids
+        self.generation, self.request_id = worker.generation, worker.request_id
+        self.since = time.time()
+        self.gpu_quarantined = False
+        self.processes: list[dict] = []  # from the latest check, root first
+        self.done = threading.Event()
+        self._process, self._control, self._cleanup = process, control, cleanup
+        self._root = process.pid
+        self._lost = False  # the supervisor died without reporting the tree's exit
+        self._events, self._leases = worker._events, worker._leases
+        self._on_exit = worker._on_capacity
+
+    def holds_gpu(self) -> bool:
+        """Re-inspect the tree: whether any process in it may hold a GPU, now or later."""
+        try:
+            pids = [self._root, *sorted(_descendants(self._root))]
+            self.processes = [info for pid in pids if (info := _process_info(pid)) is not None]
+            root = self.processes[0] if self.processes else None
+            if root is None or root["pid"] != self._root or root.get("state", "Z") in "ZX":
+                return True  # without a live root, its leftover descendants cannot be found
+            # The root is the server's own supervisor or bubblewrap, which opens no GPU.
+            return (
+                self._lost
+                or root["holds_gpu"] is not False
+                or any(
+                    info["holds_gpu"] is not False or not info["dying"]
+                    for info in self.processes[1:]
+                )
+            )
+        except Exception as exc:
+            self._failed("check", exc)
+            return True
+
+    def start(self, waited_s: float, recheck_seconds: float) -> None:
+        self._kill_descendants()
+        if self.holds_gpu() and self.gpu_ids:
+            self._leases.quarantine(self.gpu_ids, owner=self)
+            self.gpu_quarantined = True
+        self._events.emit(
+            "worker_kill_stuck",
+            level="ERROR",
+            worker_id=self.worker_id,
+            gpu_id=self.gpu_id,
+            generation=self.generation,
+            request_id=self.request_id,
+            waited_s=round(waited_s, 3),
+            pids=self.processes,
+            action="gpu_quarantined" if self.gpu_quarantined else "lease_released",
+        )
+        try:
+            threading.Thread(target=self._watch, args=(recheck_seconds,), daemon=True).start()
+        except RuntimeError as exc:
+            self._failed("watch", exc)  # a quarantine taken above stays until restart
+
+    def _kill_descendants(self) -> None:
+        killed: set[int] = set()
+        for _ in range(3):  # again for children forked while a pass ran
+            fresh = _descendants(self._root) - killed
+            if not fresh:
+                return
+            for pid in fresh:
+                try:
+                    # Below the root, not just this process: a PID the stuck tree
+                    # freed may already belong to a healthy worker.
+                    _signal(pid, signal.SIGKILL, ancestor=self._root)
+                except Exception as exc:
+                    self._failed("kill", exc)
+            killed |= fresh
+
+    def _watch(self, recheck_seconds: float) -> None:
+        while True:
+            try:
+                if self._exited(recheck_seconds):
+                    break
+                if self.gpu_quarantined and not self.holds_gpu():
+                    self._lift()
+                    self._events.emit(
+                        "gpu_quarantine_lifted",
+                        worker_id=self.worker_id,
+                        gpu_id=self.gpu_id,
+                        generation=self.generation,
+                        quarantined_s=round(time.time() - self.since, 3),
+                    )
+            except Exception as exc:  # a dead watcher would never lift the quarantine
+                self._failed("watch", exc)
+                time.sleep(recheck_seconds)
+        quarantined = self.gpu_quarantined
+        try:
+            self._cleanup()
+        finally:
+            self._lift()
+            self.done.set()
+            if self._on_exit is not None:
+                self._on_exit()
+        self._events.emit(
+            "worker_quarantine_cleared",
+            worker_id=self.worker_id,
+            gpu_id=self.gpu_id,
+            generation=self.generation,
+            duration_s=round(time.time() - self.since, 3),
+            gpu_quarantined=quarantined,
+        )
+
+    def _lift(self) -> None:
+        if self.gpu_quarantined:
+            self.gpu_quarantined = False
+            self._leases.lift_quarantine(self)
+
+    def _failed(self, step: str, exc: BaseException) -> None:
+        self._events.emit(
+            "stuck_tree_error",
+            level="ERROR",
+            worker_id=self.worker_id,
+            gpu_id=self.gpu_id,
+            generation=self.generation,
+            step=step,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+
+    def _exited(self, timeout: float) -> bool:
+        """Wait up to ``timeout`` for confirmation that the whole tree is gone."""
+        if self._control is None:
+            # Bubblewrap's exit is taken as its PID namespace being empty.
+            self._process.join(timeout)
+            return not self._process.is_alive()
+        if self._lost:
+            time.sleep(timeout)
+            return False
+        try:
+            if self._control.poll(timeout) and "exitcode" in self._control.recv():
+                self._process.join(5)  # it exits right after reporting
+                return True
+        except _WORKER_PIPE_FAILURES:
+            self._lost = True
+            self._events.emit(
+                "worker_supervisor_lost",
+                level="ERROR",
+                worker_id=self.worker_id,
+                gpu_id=self.gpu_id,
+                generation=self.generation,
+            )
+        return False
+
+    def describe(self) -> dict:
+        return {
+            "since": self.since,
+            "gpu_quarantined": self.gpu_quarantined,
+            "processes": self.processes,
+        }
 
 
 class Worker:
@@ -364,6 +536,17 @@ class Worker:
     pid: int | None = None
     _events: EventLogger = _NO_EVENTS
     _capture_dir: str | None = None
+    _leases: GPULeases | NoopLeases = NoopLeases()
+    _kill_wait_seconds: float = 60.0
+    _recheck_seconds: float = 10.0
+    _stuck_trees: tuple[StuckTree, ...] = ()  # killed trees that have not exited yet
+    _workspace: str | None = None  # an unsandboxed request's directory, until its tree exits
+    _exit_status: dict | None = None
+    _cleanup_status: dict | None = None  # the supervisor's report of a dead interpreter
+    _on_capacity: Callable[[], None] | None = None  # called when a stuck tree exits
+    # For health reports: idle, busy, killing or respawning.
+    state: str = "idle"
+    state_since: float = 0.0
 
     def __init__(
         self,
@@ -378,6 +561,9 @@ class Worker:
         sandbox: str = "bubblewrap",
         sandbox_readonly_paths: tuple[Path, ...] = (),
         start: bool = True,
+        leases: GPULeases | NoopLeases | None = None,
+        kill_wait_seconds: float = 60.0,
+        quarantine_recheck_seconds: float = 10.0,
     ) -> None:
         if isinstance(gpu_id, tuple) and sys.platform != "linux":
             raise ValueError("explicit GPU sets require Linux process supervision")
@@ -399,6 +585,11 @@ class Worker:
         self._factory = runtime_factory
         self._spawn_timeout = spawn_timeout
         self._termination_grace_seconds = termination_grace_seconds
+        self._kill_wait_seconds = kill_wait_seconds
+        self._recheck_seconds = quarantine_recheck_seconds
+        if leases is not None:
+            self._leases = leases  # quarantines GPUs a stuck process tree may hold
+        self._set_state("idle")
         self._max_requests = max_requests
         self._capture_dir = capture_dir
         self._sandbox_mode = sandbox
@@ -473,6 +664,7 @@ class Worker:
             self._conn = parent
             self._control = None
             self._exit_status = None
+            self._cleanup_status = None
             try:
                 if self._sandbox_mode == "bubblewrap":
                     self._sandbox = sandboxing.Sandbox(self._sandbox_readonly_paths)
@@ -480,17 +672,22 @@ class Worker:
                     parent.send((self._device, self._factory, self._max_requests))
                 else:
                     control, supervisor = self._ctx.Pipe()
-                    self._conn, self._control = parent, control
-                    self._proc = self._ctx.Process(
-                        target=_supervise_worker,
-                        args=(
-                            supervisor,
-                            child,
-                            self._device,
-                            self._factory,
-                            self._max_requests,
-                            self._capture_dir,
-                            self._termination_grace_seconds,
+                    # Set together, so a failed start never pairs this control pipe
+                    # with the previous generation's process.
+                    self._conn, self._control, self._proc = (
+                        parent,
+                        control,
+                        self._ctx.Process(
+                            target=_supervise_worker,
+                            args=(
+                                supervisor,
+                                child,
+                                self._device,
+                                self._factory,
+                                self._max_requests,
+                                self._capture_dir,
+                                self._termination_grace_seconds,
+                            ),
                         ),
                     )
                     self._proc.start()
@@ -599,8 +796,9 @@ class Worker:
             except _WORKER_PIPE_FAILURES as exc:
                 raise WorkerCleanupError("worker supervisor lost before cleanup completed") from exc
             # Descendants may have inherited the result pipe, so its EOF is not
-            # sufficient to detect interpreter death. The crash handler obtains
-            # the lease before authorizing the supervisor to drain that tree.
+            # sufficient to detect interpreter death. The replacement's kill
+            # obtains the lease before authorizing the supervisor to drain that tree.
+            self._cleanup_status = status
             raise EOFError(f"worker supervisor requested cleanup: {status}")
         return False
 
@@ -611,18 +809,25 @@ class Worker:
         leases: GPULeases | NoopLeases,
         cancelled: threading.Event | None = None,
     ) -> WorkerResult:
-        """Run a program, servicing its lease requests; kill+respawn on timeout,
-        crash or ``cancelled``, then raise. A poisoned context is respawned after
-        preserving its outcome. Returns the execution outcome, lease timings, and
-        retirement reason.
+        """Run a program, servicing its lease requests. Returns the execution
+        outcome, lease timings, and retirement reason.
+
+        On timeout, crash or ``cancelled`` it raises at once, with the exception's
+        ``retire_reason`` set: the caller then calls :meth:`replace`, whose kill
+        lets go of a lease the worker may still hold.
 
         The parent owns the workspace so it is removed even when the child is
         killed before its own cleanup handlers can run.
         """
+        if self.parked:
+            # Never wait for a stuck tree on a request's thread: the stall may last minutes.
+            raise GPUUnavailable("worker is waiting for its killed processes to exit")
         if getattr(self, "_respawn_failed", False):
             # A failed respawn leaves the pool a worker with no process. Revive it
             # before sending the program, or this request fails for that one's sake.
             self._abandon_and_respawn(leases, "dead")
+            if self._respawn_failed:
+                raise GPUUnavailable("cannot start a worker: its GPU is quarantined")
         if self._sandbox_mode == "bubblewrap":
             sandbox = self._sandbox
             if sandbox is None:
@@ -632,8 +837,9 @@ class Worker:
             try:
                 sandbox.prepare()
             except OSError as exc:
-                self._abandon_and_respawn(leases, "sandbox_cleanup")
-                raise WorkerCrashed(f"cannot prepare sandbox workspace: {exc}") from exc
+                crash = WorkerCrashed(f"cannot prepare sandbox workspace: {exc}")
+                crash.retire_reason = "sandbox_cleanup"
+                raise crash from exc
             result = self._run_in_workspace(
                 program, timeout, leases, sandboxing.WORKSPACE, cancelled
             )
@@ -641,13 +847,18 @@ class Worker:
                 try:
                     sandbox.prepare()
                 except OSError:
-                    wait_ms, held_ms = self._kill_with_gpu_lease(leases)
-                    result.lease_wait_ms += wait_ms
-                    result.lease_held_ms += held_ms
                     result.retire_reason = "sandbox_cleanup"
             return result
-        with tempfile.TemporaryDirectory(prefix="kcoral-program-") as workspace_dir:
-            return self._run_in_workspace(program, timeout, leases, workspace_dir, cancelled)
+        # Removed once nothing can write to it: here, or after a kill confirms the tree's exit.
+        self._workspace = tempfile.mkdtemp(prefix="kcoral-program-")
+        try:
+            result = self._run_in_workspace(program, timeout, leases, self._workspace, cancelled)
+        except Exception as exc:
+            if getattr(exc, "retire_reason", None) is None:
+                self._remove_workspace()
+            raise
+        self._remove_workspace()
+        return result
 
     def _run_in_workspace(
         self,
@@ -680,14 +891,14 @@ class Worker:
                 if not answered and cancelled is not None and cancelled.is_set():
                     # A message that beat the cancel is read first; if it is the
                     # outcome, the worker finished and need not be replaced.
-                    raise self._cancel(leases)
+                    raise self._cancel()
                 if not answered:  # no answer by the deadline -> hung
                     timed_out = WorkerTimeout(
                         f"program exceeded {timeout}s in {self._description()}"
                     )
                     timed_out.worker_id = self.worker_id
                     timed_out.output_tail = self._output_tail()  # before the kill removes it
-                    self._abandon_and_respawn(leases, "timeout")
+                    timed_out.retire_reason = "timeout"  # killed after the reply, still leased
                     raise timed_out
                 remaining -= time.monotonic() - waited_from
                 message = self._conn.recv()
@@ -712,8 +923,11 @@ class Worker:
                         # the execution deadline and wait for the complete process tree.
                         status = self._wait_for_exit(max(0, remaining))
                         if status is None:
-                            self._abandon_and_respawn(leases, "timeout")
-                            raise WorkerTimeout("worker teardown exceeded the execution timeout")
+                            timed_out = WorkerTimeout(
+                                "worker teardown exceeded the execution timeout"
+                            )
+                            timed_out.retire_reason = "timeout"
+                            raise timed_out
                         if (
                             status["orphaned"]
                             or message.get("__sandbox_children__", False)
@@ -756,9 +970,13 @@ class Worker:
                     return WorkerResult(message, lease_wait_ms, lease_held_ms)
                 if message["__lease__"] == "acquire":
                     # The child is blocked until we answer, so this may wait freely.
-                    waited_ms = leases.acquire(self._lease_key, self, cancelled=cancelled)
+                    try:
+                        waited_ms = leases.acquire(self._lease_key, self, cancelled=cancelled)
+                    except GPUUnavailable as exc:
+                        exc.retire_reason = "gpu_unavailable"  # the worker awaits a grant
+                        raise
                     if waited_ms is None:
-                        raise self._cancel(leases)
+                        raise self._cancel()
                     lease_wait_ms += waited_ms
                     held_since = time.monotonic()
                     self._conn.send({"__lease__": "granted"})
@@ -783,14 +1001,8 @@ class Worker:
             crash.lease_wait_ms = lease_wait_ms
             crash.lease_held_ms = lease_held_ms
             crash.output_tail = self._output_tail()
-            if getattr(self, "_control", None) is not None:
-                self._kill_with_gpu_lease(leases)
-            crash.exitcode = (
-                self._exit_status["exitcode"]
-                if getattr(self, "_exit_status", None) is not None
-                else self._proc.exitcode
-            )
-            self._abandon_and_respawn(leases, "crashed")
+            crash.exitcode = self._interpreter_exitcode()
+            crash.retire_reason = "crashed"  # the kill, under the lease, follows the reply
             raise crash from exc
 
     def _await_response(self, timeout: float, cancelled: threading.Event | None) -> bool:
@@ -806,9 +1018,23 @@ class Worker:
                 return False
         return False
 
-    def _cancel(self, leases: GPULeases | NoopLeases) -> RequestCancelled:
-        self._abandon_and_respawn(leases, "cancelled")
-        return RequestCancelled(f"request cancelled in {self._description()}")
+    def _interpreter_exitcode(self) -> int | None:
+        """A dead interpreter's exit code, read without waiting for its tree's cleanup."""
+        control = getattr(self, "_control", None)
+        if control is None:
+            return getattr(self._proc, "exitcode", None)
+        if self._cleanup_status is None:
+            try:  # the supervisor reports the death as soon as it reaps the interpreter
+                if control.poll(1.0):
+                    self._cleanup_status = control.recv()
+            except _WORKER_PIPE_FAILURES:
+                pass
+        return (self._cleanup_status or {}).get("interpreter_exitcode")
+
+    def _cancel(self) -> RequestCancelled:
+        cancelled = RequestCancelled(f"request cancelled in {self._description()}")
+        cancelled.retire_reason = "cancelled"
+        return cancelled
 
     def _output_tail(self) -> str:
         """What the worker had printed when it stopped answering. Its own copy
@@ -833,6 +1059,7 @@ class Worker:
         or a replacement racing a waiter creates its context alongside that
         waiter's program.
         """
+        self._set_state("killing")
         self._events.emit(
             "worker_retired",
             level=RETIRE_REASON_LEVEL.get(reason, "INFO"),
@@ -847,7 +1074,13 @@ class Worker:
         if getattr(self, "_closing", None) is not None and self._closing.is_set():
             return
         self._respawn_failed = True  # until a replacement initializes; see run
+        if leases.blocked(self.gpu_ids) or self.parked:
+            # A quarantined GPU cannot initialize a worker, and a seat already
+            # leaving two stuck trees starts no third. The pool hands this seat
+            # out again once that clears, and that request revives it.
+            return
         try:
+            self._set_state("respawning")
             self._start_process()
             with leases.initialization(self.gpu_id):
                 if getattr(self, "_closing", None) is not None and self._closing.is_set():
@@ -863,6 +1096,7 @@ class Worker:
                 finally:
                     leases.release(self._lease_key, self)
             self._respawn_failed = False
+            self._set_state("busy")  # still out of the idle set, which marks it idle
         except Exception as exc:
             if isinstance(exc, WorkerCleanupError):
                 leases.quarantine(self.gpu_ids)
@@ -870,6 +1104,15 @@ class Worker:
                 return
             self._log_failure("respawn", exc)
             raise
+
+    @property
+    def parked(self) -> bool:
+        """Two of this seat's killed trees are still alive. It starts no process
+        until one exits, so no seat ever leaves more than two."""
+        return sum(not tree.done.is_set() for tree in self._stuck_trees) > 1
+
+    def _set_state(self, state: str) -> None:
+        self.state, self.state_since = state, time.time()
 
     def _kill_with_gpu_lease(self, leases: GPULeases | NoopLeases) -> tuple[float, float]:
         """Hold the GPU lease through context teardown, even after CPU-stage timeouts."""
@@ -883,14 +1126,16 @@ class Worker:
             # A different request may quarantine a device during our CPU phase.
             # No new job may use any part of this tree's allocation while it is
             # forcibly drained, even though a normal lease is no longer possible.
-            leases.quarantine(self.gpu_ids)
+            leases.quarantine(self.gpu_ids, owner=self)
             wait_ms = 0.0
         started = time.monotonic()
         try:
-            self._kill()
+            self._kill()  # a stuck tree quarantines its GPUs itself, before this returns
         except WorkerCleanupError:
             leases.quarantine(self.gpu_ids)
             raise
+        finally:
+            leases.lift_quarantine(self)
         held_ms = (time.monotonic() - started) * 1000
         leases.release(self._lease_key, self)
         return wait_ms, held_ms
@@ -940,37 +1185,76 @@ class Worker:
         return self._exit_status
 
     def _kill(self) -> None:
-        if getattr(self, "_control", None) is not None:
-            if self._proc.pid is not None and self._exit_status is None:
+        """Terminate the process tree, then release its pipes and workspace.
+
+        A tree still alive ``kill_wait_seconds`` after the termination grace goes to
+        a :class:`StuckTree`, and this handle is free to start the next process.
+        """
+        started = time.monotonic()
+        process = getattr(self, "_proc", None)
+        control = getattr(self, "_control", None)
+        if control is not None:
+            if process is not None and process.pid is not None and self._exit_status is None:
                 try:
-                    self._control.send("terminate")
+                    control.send("terminate")
                 except _WORKER_PIPE_FAILURES:
                     pass  # A completed supervisor may already have sent its acknowledgement.
-                self._wait_for_exit()
+                wait = self._termination_grace_seconds + self._kill_wait_seconds
+                if self._wait_for_exit(wait) is None:
+                    self._conn.close()
+                    self._detach_stuck(time.monotonic() - started)
+                    return
             self._conn.close()
-            self._control.close()
+            control.close()
+            self._remove_workspace()
             return
-        process = getattr(self, "_proc", None)
         sandbox = getattr(self, "_sandbox", None)
         try:
             if process is not None:
                 _terminate_process_tree(process, self._termination_grace_seconds)
+                if process.is_alive():
+                    process.join(timeout=self._kill_wait_seconds)
         except Exception:
             pass
-        if sandbox is not None and process is not None and process.is_alive():
-            # Never clear a workspace while a surviving process can still use
-            # it, or proceed to a new generation after failed termination.
-            raise WorkerCleanupError("sandbox worker survived termination")
         try:
             self._conn.close()
         except Exception:
             pass
+        if process is not None and process.is_alive():
+            self._detach_stuck(time.monotonic() - started)
+            return
         if sandbox is not None:
             self._sandbox = None
             try:
                 sandbox.close()
             except OSError as exc:
                 self._log_failure("sandbox_cleanup", exc)
+
+    def _detach_stuck(self, waited_s: float) -> None:
+        process, control, sandbox = self._proc, self._control, self._sandbox
+        workspace, self._workspace = self._workspace, None
+        self._proc = self._control = self._sandbox = None
+
+        def cleanup() -> None:
+            if control is not None:
+                control.close()
+            if workspace is not None:
+                shutil.rmtree(workspace, ignore_errors=True)
+            if sandbox is not None:
+                try:
+                    sandbox.close()
+                except OSError as exc:
+                    self._log_failure("sandbox_cleanup", exc)
+
+        tree = StuckTree(self, process, control, cleanup)
+        live = tuple(tree for tree in self._stuck_trees if not tree.done.is_set())
+        self._stuck_trees = (*live, tree)
+        tree.start(waited_s, self._recheck_seconds)
+
+    def _remove_workspace(self) -> None:
+        workspace, self._workspace = self._workspace, None
+        if workspace is not None:
+            shutil.rmtree(workspace, ignore_errors=True)
 
     def close(self) -> None:
         try:

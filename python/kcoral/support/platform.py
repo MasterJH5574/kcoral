@@ -86,6 +86,82 @@ def _descendants(pid: int) -> set[int]:
     return found
 
 
+_PROC = Path("/proc")
+_PF_EXITING = 0x4  # task flag: do_exit has begun
+_SIGKILL_BIT = 1 << (signal.SIGKILL - 1)
+_GONE = (FileNotFoundError, ProcessLookupError)
+
+
+def _process_info(pid: int) -> dict | None:
+    """``pid``'s state for diagnostics, and whether it may hold or still take a GPU.
+
+    ``holds_gpu`` is True when a live thread has a ``/dev/nvidia*`` file open or is
+    exiting (exit closes the files before the driver finishes its teardown), and
+    None when that cannot be read. ``dying`` is True when every live thread has
+    SIGKILL pending, is exiting, or is a zombie: such a process can open nothing
+    more. Returns None once the process is gone. Nothing read here waits on the
+    target's memory map, so a process stuck in uninterruptible sleep cannot
+    stall the caller.
+    """
+    proc = _PROC / str(pid)
+    try:
+        stat = (proc / "stat").read_text()
+        fields = stat[stat.rindex(")") + 2 :].split()
+        info = {
+            "pid": pid,
+            "ppid": int(fields[1]),
+            "comm": stat[stat.index("(") + 1 : stat.rindex(")")],
+            "state": fields[0],
+            "wchan": _read_or_empty(proc / "wchan"),
+            "holds_gpu": False,
+            "dying": True,
+        }
+        tids = [entry.name for entry in os.scandir(proc / "task")]
+    except _GONE:
+        return None
+    except (OSError, ValueError, IndexError):
+        return {"pid": pid, "holds_gpu": None, "dying": False}
+    for tid in tids:
+        task = proc / "task" / tid
+        try:
+            task_fields = (task / "stat").read_text()
+            task_fields = task_fields[task_fields.rindex(")") + 2 :].split()
+            if task_fields[0] in "ZX":
+                continue  # finished exiting; a zombie leader may still have live threads
+            exiting = bool(int(task_fields[6]) & _PF_EXITING)
+            if not (exiting or int(task_fields[28]) & _SIGKILL_BIT):
+                info["dying"] = False
+            if exiting:
+                info["holds_gpu"] = True
+                continue
+            if info["holds_gpu"] is False and _opens_gpu(task / "fd"):
+                info["holds_gpu"] = True
+        except _GONE:
+            continue
+        except (OSError, ValueError, IndexError):
+            if info["holds_gpu"] is False:
+                info["holds_gpu"] = None  # unreadable counts as possibly held
+            info["dying"] = False
+    return info
+
+
+def _opens_gpu(fd_dir: Path) -> bool:
+    for entry in os.scandir(fd_dir):
+        try:
+            if os.readlink(entry.path).startswith("/dev/nvidia"):
+                return True
+        except _GONE:
+            continue  # closed while listed
+    return False
+
+
+def _read_or_empty(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
 def _pidfd_open(pid: int) -> int:
     native = getattr(os, "pidfd_open", None)
     if native is not None:
@@ -113,13 +189,14 @@ def _pidfd_signal(fd: int, sig: int) -> None:
         raise OSError(ctypes.get_errno(), "pidfd_send_signal failed")
 
 
-def _signal(pid: int, sig: int) -> None:
+def _signal(pid: int, sig: int, ancestor: int | None = None) -> None:
+    """Signal ``pid`` if it descends from ``ancestor`` (by default, this process)."""
     try:
         fd = _pidfd_open(pid)
         try:
             # Pin the identity before checking ancestry, so PID reuse cannot
             # direct a cleanup signal at another request's process.
-            if pid in _descendants(os.getpid()):
+            if pid in _descendants(os.getpid() if ancestor is None else ancestor):
                 _pidfd_signal(fd, sig)
         finally:
             os.close(fd)
@@ -157,8 +234,8 @@ def _drain_children(runner, grace: float) -> bool:
             elif pid not in signaled:
                 _signal(pid, signal.SIGTERM)
                 signaled.add(pid)
-        # An uninterruptible process must keep its GPU reservation. Do not
-        # acknowledge cleanup until the complete tree has exited.
+        # Never acknowledge a live tree. The parent stops waiting for an
+        # uninterruptible one and decides about its GPU from what it holds.
         time.sleep(0.02)
 
 

@@ -98,8 +98,12 @@ def test_health():
         "load",
         "target",
         "versions",
+        "gpus",
+        "workers",
     }
     assert data["status"] == "ok" and data["gpu_count"] == 1
+    assert data["gpus"][0]["quarantined"] is None
+    assert {worker["state"] for worker in data["workers"]} == {"idle"}
     assert data["load"] == {
         "request_capacity": ServerConfig().workers_per_gpu,
         "requests_in_progress": 0,
@@ -683,7 +687,8 @@ def test_client_disconnect_kills_the_running_request(tmp_path):
         generation = pool._workers[0].generation
         _post_then_disconnect(url, sleep, lambda: pool.active_requests == 1)
         _wait_until(lambda: pool.active_requests == 0)
-        assert pool._workers[0].generation == generation + 1
+        # Replied first; the replacement follows in the background.
+        _wait_until(lambda: pool._workers[0].generation == generation + 1)
         finished = [e for e in _events(app) if e["event"] == "request_finished"]
         assert [(e["finish_reason"], e["http_status"]) for e in finished] == [("cancelled", 499)]
         assert any(

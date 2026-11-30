@@ -151,7 +151,7 @@ def main(path):
         assert result.execution.status == "FAILED"
         assert "background processes" in result.execution.error["message"]
     assert marker.exists()
-    assert not Path(f"/proc/{marker.read_text()}").exists()
+    wait_for(lambda: not Path(f"/proc/{marker.read_text()}").exists())  # a timeout's kill follows
     recovered = pool.submit(build("def main(): return 42"), timeout=5)
     assert recovered.execution.status == "COMPLETED"
 
@@ -228,8 +228,11 @@ def main():
     # that is still inside its 10-second execution deadline.
     try:
         if ending == "timeout":
-            with pytest.raises(WorkerTimeout):
+            with pytest.raises(WorkerTimeout) as caught:
                 worker.run(program, timeout=1, leases=leases)
+            if gpus is not None:  # the tree may still run: its kill releases the devices
+                assert all(leases._holder[gpu] is worker for gpu in gpus)
+            worker.replace(leases, caught.value.retire_reason)
         else:
             result = worker.run(program, timeout=10, leases=leases)
             if ending == "crash":
@@ -461,11 +464,14 @@ def cpu_phase(marker, resume):
                 resume.touch()
             with pytest.raises(PoolBusy):
                 pending.result(timeout=10)
+        wait_for(lambda: not pool._replacing)  # the transient worker is disposed after the reply
         assert not workers[0]._proc.is_alive()
         assert pool.active_requests == 0
-        for gpu in workers[0].gpu_ids:
-            with pytest.raises(GPUUnavailable):
-                pool._leases.acquire(gpu, "next")
+        quarantined, *drained = workers[0].gpu_ids
+        with pytest.raises(GPUUnavailable):
+            pool._leases.acquire(quarantined, "next")
+        # The rest were refused only while the tree was drained without a lease.
+        assert not pool._leases.blocked(tuple(drained))
     finally:
         for worker in workers:
             worker.close()
@@ -582,9 +588,10 @@ def cpu_phase():
             pool._leases.release_many(held, "peer")
         with pytest.raises(WorkerCrashed) as error:
             pending.result(timeout=10)
-        assert error.value.exitcode == (-15 if ending == "supervisor_error" else 17)
-    assert terminated.exists()
-    assert not Path(f"/proc/{marker.read_text()}").exists()
+        # A crash replies before the drain: an interpreter still alive has no exit code yet.
+        assert error.value.exitcode == (None if ending == "supervisor_error" else 17)
+    wait_for(terminated.exists)
+    wait_for(lambda: not Path(f"/proc/{marker.read_text()}").exists())
 
 
 @dataclass

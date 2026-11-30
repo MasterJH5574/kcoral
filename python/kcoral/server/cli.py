@@ -117,6 +117,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="SIGTERM-to-SIGKILL window when killing a hung or crashed worker",
     )
     parser.add_argument(
+        "--worker-kill-wait-seconds",
+        type=float,
+        default=_DEFAULTS.worker_kill_wait_seconds,
+        help="after the grace period, how long a killed worker's processes may take to "
+        "exit before the server stops waiting and keeps watching them in the background",
+    )
+    parser.add_argument(
+        "--worker-quarantine-recheck-seconds",
+        type=float,
+        default=_DEFAULTS.worker_quarantine_recheck_seconds,
+        help="how often to re-check a killed worker's leftover processes; their GPU stays "
+        "quarantined until a check finds none of them holding it",
+    )
+    parser.add_argument(
         "--sandbox",
         choices=("none", "bubblewrap"),
         default=_DEFAULTS.sandbox,
@@ -189,6 +203,8 @@ def config_from_args(args: argparse.Namespace) -> ServerConfig:
         sandbox_readonly_paths=args.sandbox_readonly_path,
         lease_policy=args.lease_policy,
         worker_termination_grace_seconds=args.worker_termination_grace_seconds,
+        worker_kill_wait_seconds=args.worker_kill_wait_seconds,
+        worker_quarantine_recheck_seconds=args.worker_quarantine_recheck_seconds,
         max_request_bytes=args.max_request_bytes,
         max_response_bytes=args.max_response_bytes,
         output_limit_bytes=args.output_limit_bytes,

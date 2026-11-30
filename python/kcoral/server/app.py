@@ -17,7 +17,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -156,6 +156,8 @@ def create_app(
                 sandbox=app.state.sandbox,
                 sandbox_readonly_paths=tuple(config.sandbox_readonly_paths),
                 lease_policy=config.lease_policy,
+                kill_wait_seconds=config.worker_kill_wait_seconds,
+                quarantine_recheck_seconds=config.worker_quarantine_recheck_seconds,
             )
         except BaseException as exc:
             events.emit(
@@ -240,6 +242,15 @@ def create_app(
     async def health(request: Request) -> dict[str, object]:
         """Read endpoint status, load, and compilation environment."""
         pool = request.app.state.pool
+        details = pool.health()
+        for worker in details["workers"]:
+            worker["state_since"] = _rfc3339(worker["state_since"])
+            for tree in worker.get("stuck_process_trees", ()):
+                tree["since"] = _rfc3339(tree["since"])
+        for gpu in details["gpus"]:
+            gpu["quarantined_since"] = gpu["quarantined_since"] and _rfc3339(
+                gpu["quarantined_since"]
+            )
         return {
             "status": "ok",
             "instance_id": request.app.state.instance_id,
@@ -248,6 +259,8 @@ def create_app(
             "load": pool.load(),
             "target": pool.target(),
             "versions": pool.versions(),
+            "gpus": details["gpus"],
+            "workers": details["workers"],
         }
 
     @app.get("/internal/worker-status", include_in_schema=False)
@@ -573,6 +586,10 @@ def create_app(
     return app
 
 
+def _rfc3339(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 async def _cancel_on_disconnect(receive, cancelled: threading.Event) -> None:
     while (await receive())["type"] != "http.disconnect":
         pass
@@ -684,6 +701,17 @@ class HealthResponse(BaseModel):
     load: RequestLoad
     target: dict[str, str] = Field(description="Compilation target.")
     versions: dict[str, str] = Field(description="Installed runtime and toolchain versions.")
+    gpus: list[dict[str, Any]] | None = Field(
+        None,
+        description="Per GPU: lease_depth, lease_holder, quarantined "
+        "(permanent, stuck_process or null) and quarantined_since.",
+    )
+    workers: list[dict[str, Any]] | None = Field(
+        None,
+        description="Per worker seat: worker_id, gpu_id, generation, state (idle, busy, "
+        "killing, parked, respawning or dead), state_since, state_seconds, request_id "
+        "while busy or killing, and stuck_process_trees: killed process trees still alive.",
+    )
 
 
 logger = logging.getLogger("uvicorn.error")

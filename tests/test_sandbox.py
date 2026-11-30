@@ -652,7 +652,7 @@ def test_parent_workspace_cleanup_preserves_program_outcome(monkeypatch, status)
     monkeypatch.setattr(worker, "_kill", lambda: calls.append("kill"))
     result = worker.run(None, 10, NoopLeases())
 
-    assert calls == ["prepare", "prepare", "kill"]
+    assert calls == ["prepare", "prepare"]  # the pool kills and replaces it after the reply
     assert result.execution is execution
     assert result.finish_reason == ("completed" if status == "COMPLETED" else "program_failed")
     assert result.retire_reason == "sandbox_cleanup"
@@ -687,6 +687,7 @@ def main():
             NoopLeases(),
         )
     assert "sandbox-timeout-output" in caught.value.output_tail
+    worker.replace(NoopLeases(), caught.value.retire_reason)  # what the pool does
     assert not root.exists()
     assert worker.pid != old_pid
     assert run(worker, parsed("def main(): return 'recovered'"))[0] == "recovered"
@@ -726,8 +727,9 @@ def main():
             except OSError:
                 pass
         assert len(processes) >= 3  # reaper, interpreter, detached child
-        with pytest.raises(WorkerTimeout):
+        with pytest.raises(WorkerTimeout) as caught:
             pending.result()
+    worker.replace(NoopLeases(), caught.value.retire_reason)  # what the pool does
     for entry in processes:
         try:
             if os.readlink(entry / "ns/pid") == namespace:

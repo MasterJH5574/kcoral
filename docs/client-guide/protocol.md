@@ -120,9 +120,17 @@ compiler or command-line tool. CPU servers report the available `tvm_ffi` versio
 | `load.requests_waiting` | integer | Requests awaiting assignment at this endpoint |
 | `target` | object | Compilation target, including `arch` on a GPU server; empty on a CPU server |
 | `versions` | object | Runtime and toolchain version strings |
+| `gpus` | array | Direct server only. Per GPU: `gpu_id`, `lease_depth`, `lease_holder` (a `worker_id` or null), `quarantined` (`stuck_process`, `permanent` or null) and `quarantined_since` |
+| `workers` | array | Direct server only. Per worker: `worker_id`, `gpu_id`, `generation`, `state`, `state_since`, `state_seconds`, `request_id` while `busy` or `killing`, and `stuck_process_trees` |
 
-Direct-server capacity counts workers, excluding background replacements, and
-becomes zero during shutdown. Router capacity counts execution connections on
+Direct-server capacity counts workers, excluding background replacements,
+parked workers and workers on a quarantined GPU, and becomes zero during
+shutdown. A worker's `state` is `idle`, `busy`, `killing`, `respawning`,
+`parked` (two of its killed process trees are still alive; it takes no request
+until one exits) or `dead` (its last replacement failed; the next request
+revives it). A GPU is quarantined while a killed worker's leftover
+process may still hold it; requests that need it receive 503 until a check finds
+it free. Router capacity counts execution connections on
 eligible nodes; its request counts cover submissions through that router.
 
 Counts can change before submission. During recovery or cleanup, in-progress
